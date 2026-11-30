@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<title>three.js webgpu - tsl grass</title>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
+		<meta property="og:title" content="three.js webgpu - tsl grass">
+		<meta property="og:type" content="website">
+		<meta property="og:url" content="https://threejs.org/examples/webgpu_tsl_grass.html">
+		<meta property="og:image" content="https://threejs.org/examples/screenshots/webgpu_tsl_grass.jpg">
+		<link type="text/css" rel="stylesheet" href="example.css">
+	</head>
+	<body>
+
+		<div id="info" class="invert">
+			<a href="https://threejs.org/" target="_blank" rel="noopener" class="logo-link"></a>
+
+			<div class="title-wrapper">
+				<a href="https://threejs.org/" target="_blank" rel="noopener">three.js</a><span>Grass</span>
+			</div>
+
+			<small>Grass on an endless terrain, placed in the vertex shader and bent with a compute shader. The ball follows the hills using <code>ReadbackBuffer</code>.</small>
+		</div>
+
+		<script type="importmap">
+			{
+				"imports": {
+					"three": "../build/three.webgpu.js",
+					"three/webgpu": "../build/three.webgpu.js",
+					"three/tsl": "../build/three.tsl.js",
+					"three/addons/": "./jsm/"
+				}
+			}
+		</script>
+
+		<script type="module">
+
+			import * as THREE from 'three/webgpu';
+			import { Fn, If, atan, cameraPosition, color, cos, deltaTime, exp, float, floor, fract, hash, instanceIndex, instancedArray, ivec2, mix, mx_noise_float, positionGeometry, positionLocal, positionWorld, round, sin, smoothstep, step, transformNormalToView, uint, uniform, uvec2, vec2, vec3, vec4, vertexIndex, vertexStage } from 'three/tsl';
+
+			import { Inspector } from 'three/addons/inspector/Inspector.js';
+
+			import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+			let camera, scene, renderer, controls;
+			let ball, grass, sun, ballHeight, updateHeights, updateBallHeight, updateBend;
+
+			const timer = new THREE.Timer();
+			timer.connect( document );
+
+			const BALL_RADIUS = 0.5;
+			const BALL_SPEED = 2.5;
+
+			let heading = 0;
+			let groundHeight = 0, readingHeight = false;
+
+			const ballHeightReadback = new THREE.ReadbackBuffer( Float32Array.BYTES_PER_ELEMENT );
+
+			const sunOffset = new THREE.Vector3( 4, 8, 3 );
+			const rollAxis = new THREE.Vector3();
+			const roll = new THREE.Quaternion();
+			const up = new THREE.Vector3( 0, 1, 0 );
+
+			const CELL_SIZE = 0.125;
+
+			const BORDER_NOISE = 1.5;
+
+			const HEIGHT_SEGMENTS = 160;
+			const HEIGHT_CELL = 0.5;
+			const HEIGHT_SIDE = HEIGHT_SEGMENTS + 1;
+
+			const BEND_SIZE = 128;
+			const BEND_REACH = BEND_SIZE * CELL_SIZE / 2 - 1.5;
+
+			// uniforms
+
+			const ballPosition = uniform( new THREE.Vector2() );
+			const ballDirection = uniform( new THREE.Vector2( 1, 0 ) );
+			const bladesPerSide = uniform( 0, 'uint' );
+
+			const fieldRadius = uniform( 6 );
+			const bladeHeight = uniform( 0.65 );
+			const bladeWidth = uniform( 0.17 );
+			const baseColor = uniform( new THREE.Color( '#54c952' ) );
+			const tipColor = uniform( new THREE.Color( '#a0ff7d' ) );
+
+			init();
+
+			function init() {
+
+				camera = new THREE.PerspectiveCamera( 50, window.innerWidth / window.innerHeight, 0.1, 200 );
+				camera.position.set( - 6.52, 9.07, 9.68 );
+
+				scene = new THREE.Scene();
+				scene.background = new THREE.Color( '#f3e1b6' );
+
+				// lights
+
+				sun = new THREE.DirectionalLight( '#ffffff', 1.6 );
+				sun.castShadow = true;
+				sun.shadow.mapSize.set( 2048, 2048 );
+				sun.shadow.camera.left = - 8;
+				sun.shadow.camera.right = 8;
+				sun.shadow.camera.top = 8;
+				sun.shadow.camera.bottom = - 8;
+				sun.shadow.camera.near = 1;
+				sun.shadow.camera.far = 30;
+				sun.shadow.bias = - 0.001;
+				scene.add( sun, sun.target );
+
+				scene.add( new THREE.HemisphereLight( '#fff6df', '#6b8f4e', 0.6 ) );
+
+				const gradientMap = new THREE.TextureLoader().load( 'textures/gradientMaps/threeTone.jpg' );
+				gradientMap.minFilter = THREE.NearestFilter;
+				gradientMap.magFilter = THREE.NearestFilter;
+				gradientMap.generateMipmaps = false;
+
+				const perlin = ( position, size ) => mx_noise_float( position.div( size ) );
+
+				// heights
+
+				const heights = instancedArray( HEIGHT_SIDE * HEIGHT_SIDE, 'vec4' );
+				const heightOrigin = floor( ballPosition.div( HEIGHT_CELL ) ).sub( HEIGHT_SEGMENTS / 2 ).mul( HEIGHT_CELL );
+
+				updateHeights = Fn( () => {
+
+					const sample = vec2( instanceIndex.mod( uint( HEIGHT_SIDE ) ).toFloat(), instanceIndex.div( uint( HEIGHT_SIDE ) ).toFloat() );
+					const position = heightOrigin.add( sample.mul( HEIGHT_CELL ) );
+
+					const hills = ( offset ) => perlin( position.add( offset ), 5.8 ).mul( 1.7 );
+
+					const e = HEIGHT_CELL / 2;
+					const dx = hills( vec2( e, 0 ) ).sub( hills( vec2( - e, 0 ) ) );
+					const dz = hills( vec2( 0, e ) ).sub( hills( vec2( 0, - e ) ) );
+					const normal = vec3( dx.negate(), e * 2, dz.negate() ).normalize();
+
+					heights.element( instanceIndex ).assign( vec4( normal, hills( vec2( 0 ) ) ) );
+
+				} )().compute( HEIGHT_SIDE * HEIGHT_SIDE ).setName( 'Update Heights' );
+
+				const groundAt = Fn( ( [ position ] ) => {
+
+					const local = position.sub( heightOrigin ).div( HEIGHT_CELL );
+					const i = floor( local );
+					const f = fract( local );
+
+					const read = ( x, y ) => heights.element( i.y.add( y ).mul( HEIGHT_SIDE ).add( i.x.add( x ) ).toUint() );
+
+					return mix( mix( read( 0, 0 ), read( 1, 0 ), f.x ), mix( read( 0, 1 ), read( 1, 1 ), f.x ), f.y );
+
+				} );
+
+				// ball height
+
+				ballHeight = instancedArray( 1, 'float' );
+
+				updateBallHeight = Fn( () => {
+
+					ballHeight.element( 0 ).assign( groundAt( ballPosition ).w );
+
+				} )().compute( 1 ).setName( 'Update Ball Height' );
+
+				const borderDistance = ( position ) => fieldRadius.add( perlin( position, 2.4 ).mul( BORDER_NOISE ) ).sub( position.distance( ballPosition ) );
+
+				// terrain
+
+				const terrainMaterial = new THREE.MeshToonNodeMaterial( { color: '#cdf98b', gradientMap } );
+				terrainMaterial.positionNode = Fn( () => {
+
+					const position = positionLocal.xz.add( heightOrigin ).add( HEIGHT_SEGMENTS * HEIGHT_CELL / 2 );
+
+					return vec3( position.x, heights.element( vertexIndex ).w, position.y );
+
+				} )();
+				terrainMaterial.normalNode = transformNormalToView( vertexStage( heights.element( vertexIndex ).xyz ).normalize() );
+				terrainMaterial.maskNode = borderDistance( positionWorld.xz ).greaterThan( 0 );
+
+				const terrain = new THREE.Mesh( new THREE.PlaneGeometry( HEIGHT_SEGMENTS * HEIGHT_CELL, HEIGHT_SEGMENTS * HEIGHT_CELL, HEIGHT_SEGMENTS, HEIGHT_SEGMENTS ).rotateX( - Math.PI / 2 ), terrainMaterial );
+				terrain.frustumCulled = false;
+				terrain.receiveShadow = true;
+				scene.add( terrain );
+
+				// bend
+
+				const bend = instancedArray( BEND_SIZE * BEND_SIZE, 'vec2' );
+
+				updateBend = Fn( () => {
+
+					const pressed = bend.element( instanceIndex );
+
+					const cell = vec2( instanceIndex.mod( uint( BEND_SIZE ) ).toFloat(), instanceIndex.div( uint( BEND_SIZE ) ).toFloat() );
+					const ballCell = ballPosition.div( CELL_SIZE );
+					const nearestCell = cell.add( round( ballCell.sub( cell ).div( BEND_SIZE ) ).mul( BEND_SIZE ) );
+
+					const offset = nearestCell.add( 0.5 ).mul( CELL_SIZE ).sub( ballPosition );
+					const distance = offset.length();
+
+					const side = offset.sub( ballDirection.mul( offset.dot( ballDirection ) ) );
+					const direction = ballDirection.add( side.div( BALL_RADIUS ) ).normalize();
+					const press = smoothstep( BALL_RADIUS * 0.75, BALL_RADIUS * 1.5, distance ).oneMinus();
+
+					const rate = press.greaterThan( pressed.length() ).select( 20, 4.5 );
+					const dt = deltaTime.min( 1 / 30 );
+					const next = mix( pressed, direction.mul( press ), exp( rate.mul( dt ).negate() ).oneMinus() );
+
+					pressed.assign( distance.lessThan( BEND_REACH ).select( next, vec2( 0 ) ) );
+
+				} )().compute( BEND_SIZE * BEND_SIZE ).setName( 'Update Bend' );
+
+				// grass
+
+				const cell = floor( ballPosition.div( CELL_SIZE ) )
+					.add( vec2( instanceIndex.mod( bladesPerSide ).toFloat(), instanceIndex.div( bladesPerSide ).toFloat() ) )
+					.sub( bladesPerSide.div( 2 ).toFloat() );
+
+				const randomAt = ( position, n ) => {
+
+					const id = uvec2( ivec2( position ) );
+
+					return hash( id.x.mul( uint( 65536 ) ).add( id.y ).add( uint( n ) ) );
+
+				};
+
+				const root = cell.add( vec2( randomAt( cell, 0 ), randomAt( cell, 1 ) ) ).mul( CELL_SIZE );
+
+				const tuftCenter = Fn( () => {
+
+					const position = root.div( 0.95 );
+					const nearest = float( 2 ).toVar();
+					const center = vec2( 0 ).toVar();
+
+					for ( let x = - 1; x <= 1; x ++ ) {
+
+						for ( let y = - 1; y <= 1; y ++ ) {
+
+							const tuftCell = floor( position ).add( vec2( x, y ) );
+							const candidate = tuftCell.add( vec2( randomAt( tuftCell, 2 ), randomAt( tuftCell, 3 ) ) );
+							const distance = position.distance( candidate );
+
+							If( distance.lessThan( nearest ), () => {
+
+								nearest.assign( distance );
+								center.assign( candidate );
+
+							} );
+
+						}
+
+					}
+
+					return center.mul( 0.95 );
+
+				} );
+
+				const grassMaterial = new THREE.MeshToonNodeMaterial( { gradientMap, side: THREE.DoubleSide } );
+				grassMaterial.positionNode = Fn( () => {
+
+					const edge = smoothstep( 0, 1.5, borderDistance( root ) );
+					const start = randomAt( cell, 6 ).mul( 0.7 );
+					const grow = smoothstep( start, start.add( 0.3 ), edge );
+					const height = bladeHeight.mul( randomAt( cell, 5 ).sub( 0.5 ).mul( 0.5 ).add( 1 ) ).mul( grow );
+
+					const t = positionGeometry.y;
+					const taper = mix( 1, 0.15, t.mul( t ) );
+					const side = positionGeometry.x.mul( bladeWidth ).mul( taper ).mul( grow );
+
+					const toCamera = cameraPosition.xz.sub( root ).normalize();
+					const turn = randomAt( cell, 4 ).sub( 0.5 ).mul( 0.8 );
+					const across = vec2( toCamera.y, toCamera.x.negate() ).mul( cos( turn ) ).add( toCamera.mul( sin( turn ) ) );
+
+					const fromTuft = root.sub( tuftCenter() );
+					const outward = fromTuft.div( fromTuft.length().max( 0.001 ) );
+
+					const bendCell = cell.sub( floor( cell.div( BEND_SIZE ) ).mul( BEND_SIZE ) );
+					const nearBall = smoothstep( BEND_REACH - 2, BEND_REACH, root.distance( ballPosition ) ).oneMinus();
+					const pressed = bend.element( bendCell.y.mul( BEND_SIZE ).add( bendCell.x ).toUint() ).mul( nearBall );
+					const amount = smoothstep( 0, 1, pressed.length() );
+
+					const bendDirection = mix( outward, pressed.div( pressed.length().max( 0.001 ) ), amount );
+					const direction = bendDirection.div( bendDirection.length().max( 0.001 ) );
+
+					const angle = amount.mul( 1.3 ).add( t.mul( 0.11 ) );
+					const reach = t.mul( height );
+
+					const over = direction.mul( reach.mul( sin( angle ) ) );
+					const rise = reach.mul( cos( angle ) );
+
+					return vec3(
+						root.x.add( across.x.mul( side ) ).add( over.x ),
+						groundAt( root ).w.add( rise ),
+						root.y.add( across.y.mul( side ) ).add( over.y )
+					);
+
+				} )();
+
+				grassMaterial.normalNode = transformNormalToView( vertexStage( groundAt( root ).xyz ).normalize() );
+				grassMaterial.colorNode = mix( baseColor, tipColor, positionGeometry.y );
+
+				grass = new THREE.Mesh( new THREE.PlaneGeometry( 1, 1, 1, 4 ).translate( 0, 0.5, 0 ), grassMaterial );
+				grass.frustumCulled = false;
+				grass.receiveShadow = true;
+				scene.add( grass );
+
+				updateGrid();
+
+				// ball
+
+				const ballMaterial = new THREE.MeshToonNodeMaterial( { gradientMap } );
+				ballMaterial.colorNode = mix( color( '#e63946' ), color( '#ffffff' ), step( 0, sin( atan( positionLocal.z, positionLocal.x ).mul( 2 ) ) ) );
+
+				ball = new THREE.Mesh( new THREE.SphereGeometry( BALL_RADIUS, 64, 32 ), ballMaterial );
+				ball.castShadow = true;
+				scene.add( ball );
+
+				// renderer
+
+				renderer = new THREE.WebGPURenderer( { antialias: true } );
+				renderer.shadowMap.enabled = true;
+				renderer.inspector = new Inspector();
+				renderer.setPixelRatio( window.devicePixelRatio );
+				renderer.setSize( window.innerWidth, window.innerHeight );
+				renderer.setAnimationLoop( animate );
+				document.body.appendChild( renderer.domElement );
+
+				// controls
+
+				controls = new OrbitControls( camera, renderer.domElement );
+				controls.target.set( - 0.62, - 0.8, 0.92 );
+				controls.enableDamping = true;
+				controls.enableZoom = false;
+				controls.enablePan = false;
+				controls.update();
+
+				const polar = controls.getPolarAngle();
+
+				controls.minPolarAngle = polar - 0.15;
+				controls.maxPolarAngle = polar + 0.15;
+
+				// events
+
+				window.addEventListener( 'resize', onWindowResize );
+
+				// debug
+
+				const gui = renderer.inspector.createParameters( 'Parameters' );
+				gui.add( fieldRadius, 'value', 4, 11, 0.1 ).name( 'field radius' ).onChange( updateGrid );
+				gui.add( bladeHeight, 'value', 0.35, 1, 0.01 ).name( 'blade height' );
+				gui.add( bladeWidth, 'value', 0.1, 0.25, 0.01 ).name( 'blade width' );
+				gui.addColor( baseColor, 'value' ).name( 'base color' );
+				gui.addColor( tipColor, 'value' ).name( 'tip color' );
+
+			}
+
+			function updateGrid() {
+
+				const side = Math.ceil( 2 * ( fieldRadius.value + BORDER_NOISE ) / CELL_SIZE ) + 2;
+
+				bladesPerSide.value = side;
+				grass.count = side * side;
+
+			}
+
+			function onWindowResize() {
+
+				camera.aspect = window.innerWidth / window.innerHeight;
+				camera.updateProjectionMatrix();
+
+				renderer.setSize( window.innerWidth, window.innerHeight );
+
+			}
+
+			function animate() {
+
+				timer.update();
+
+				const delta = Math.min( timer.getDelta(), 1 / 30 );
+				const time = timer.getElapsed();
+
+				heading += Math.sin( time * 0.3 ) * 0.5 * delta;
+
+				const dx = Math.cos( heading ) * BALL_SPEED * delta;
+				const dz = Math.sin( heading ) * BALL_SPEED * delta;
+				const dy = groundHeight + BALL_RADIUS - ball.position.y;
+
+				const distance = Math.hypot( dx, dz );
+				const wobble = ( Math.sin( time * 0.4 ) + Math.sin( time * 0.23 + 2 ) ) * 0.4;
+
+				if ( distance > 0 ) {
+
+					rollAxis.set( dz, 0, - dx ).divideScalar( distance ).applyAxisAngle( up, wobble );
+					ball.quaternion.premultiply( roll.setFromAxisAngle( rollAxis, distance / BALL_RADIUS ) );
+
+				}
+
+				ball.position.x += dx;
+				ball.position.y += dy;
+				ball.position.z += dz;
+				ballPosition.value.set( ball.position.x, ball.position.z );
+				ballDirection.value.set( Math.cos( heading ), Math.sin( heading ) );
+
+				sun.target.position.copy( ball.position );
+				sun.position.copy( ball.position ).add( sunOffset );
+
+				camera.position.x += dx;
+				camera.position.y += dy;
+				camera.position.z += dz;
+				controls.target.x += dx;
+				controls.target.y += dy;
+				controls.target.z += dz;
+				controls.update();
+
+				renderer.compute( [ updateHeights, updateBallHeight, updateBend ] );
+				renderer.render( scene, camera );
+
+				if ( readingHeight === false ) {
+
+					readingHeight = true;
+
+					renderer.getArrayBufferAsync( ballHeight.value, ballHeightReadback ).then( () => {
+
+						groundHeight = new Float32Array( ballHeightReadback.buffer )[ 0 ];
+
+						ballHeightReadback.release();
+						readingHeight = false;
+
+					} );
+
+				}
+
+			}
+
+		</script>
+	</body>
+</html>
